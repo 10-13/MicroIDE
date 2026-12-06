@@ -7,17 +7,39 @@ function call(which,...args){
 }
 export async function initialize(source,status){
  if(!window.crossOriginIsolated){status("Базовые подсказки · для rust-analyzer требуется изоляция страницы");return}
+ let phase="загрузка описаний std";
  status("Загрузка rust-analyzer…");
- function failed(error){ready=false;worker?.terminate();for(const p of pending.values())p.reject(error);pending.clear();status("rust-analyzer недоступен · базовые подсказки")}
+ function failed(error){
+   ready=false;worker?.terminate();
+   for(const request of pending.values())request.reject(error);
+   pending.clear();
+   status("rust-analyzer · "+phase+": "+(error.message||String(error)));
+ }
  try{
-   let response=await fetch("./analyzer/std.json.gz");if(!response.ok)throw Error(response.status);
-   const libraries=await new Response(response.body.pipeThrough(new DecompressionStream("gzip"))).json();
+   const response=await fetch("./analyzer/std.json.gz");
+   if(!response.ok)throw Error("HTTP "+response.status);
+   const bytes=new Uint8Array(await response.arrayBuffer());
+   const compressed=bytes[0]===0x1f&&bytes[1]===0x8b;
+   const json=compressed?new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))):new Response(bytes);
+   const libraries=await json.json();
+   phase="запуск WASM";
    worker=new Worker("./analyzer/worker.js");
-   await new Promise((resolve,reject)=>{
-     worker.onerror=e=>{const err=Error(e.message);reject(err);failed(err)};
-     worker.onmessage=({data})=>{if(data.id==="ra-worker-ready"){resolve();return}const p=pending.get(data.id);if(p){pending.delete(data.id);p.resolve(data.result)}};
-   });
-   snapshot=source();await call("init",snapshot,...libraries);ready=true;status("rust-analyzer готов");
+   let rejectStartup;
+   const deadline=setTimeout(()=>rejectStartup(Error("нет ответа от worker за 90 с")),90000);
+   try{
+     await new Promise((resolve,reject)=>{
+       rejectStartup=reject;
+       worker.onerror=e=>{const err=Error(e.message||"ошибка worker");reject(err);failed(err)};
+       worker.onmessage=({data})=>{
+         if(data.startupError){const err=Error(data.startupError);reject(err);failed(err);return}
+         if(data.id==="ra-worker-ready"){resolve();return}
+         const p=pending.get(data.id);if(p){pending.delete(data.id);p.resolve(data.result)}
+       };
+     });
+   }finally{clearTimeout(deadline)}
+   phase="инициализация std";
+   snapshot=source();await call("init",snapshot,...libraries);
+   ready=true;phase="анализ кода";status("rust-analyzer готов");
  }catch(e){failed(e)}
 }
 export function isReady(){return ready}
